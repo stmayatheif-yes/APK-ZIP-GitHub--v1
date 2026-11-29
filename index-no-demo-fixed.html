@@ -1,0 +1,1340 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>APK / ZIP 專案架構分析器｜GitHub 風險檢查</title>
+  <!-- 載入 Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- 載入 JSZip 用於本機檔案即時解析 -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <!-- 載入 Google Fonts: Inter 與 JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Inter"', '"Noto Sans TC"', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'monospace'],
+          },
+          colors: {
+            ide: {
+              bg: '#0b0e14',
+              panel: '#111622',
+              surface: '#161d2e',
+              hover: '#1e273d',
+              border: '#253047',
+              accent: '#38bdf8',
+            }
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    body {
+      background-color: #0b0e14;
+      color: #e2e8f0;
+      font-family: 'Inter', 'Noto Sans TC', sans-serif;
+    }
+    /* 自訂捲軸樣式，營造 IDE 質感 */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0b0e14;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #253047;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #3b4c6e;
+    }
+    .drop-active {
+      border-color: #38bdf8 !important;
+      background-color: rgba(56, 189, 248, 0.08) !important;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col antialiased selection:bg-sky-500/30 selection:text-sky-200">
+
+  <!-- 全域訊息提示框 (取代 alert) -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- 頂部導覽列 -->
+  <header class="sticky top-0 z-30 border-b border-ide-border bg-ide-panel/90 backdrop-blur-md">
+    <div class="max-w-[1600px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 shrink-0">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+          </svg>
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-base sm:text-lg font-bold text-slate-100 tracking-tight">APK / ZIP 專案架構分析器</h1>
+            <span class="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono font-medium bg-sky-500/10 text-sky-400 border border-sky-500/20">
+              GitHub 合規檢測版
+            </span>
+          </div>
+          <p class="text-xs text-slate-400">本機封裝檔結構解析、常見 SDK 特徵辨識與 GitHub 上傳風險提示</p>
+        </div>
+      </div>
+
+      <!-- 右側操作按鈕區 -->
+      <div class="flex items-center gap-2 sm:gap-3">
+        <label for="file-input" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 transition flex items-center gap-1.5 cursor-pointer shadow-lg shadow-sky-500/10">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+          </svg>
+          <span>上傳 .APK / .ZIP</span>
+        </label>
+        <input id="file-input" type="file" accept=".zip,.apk,.jar,.aab" class="hidden" />
+      </div>
+    </div>
+  </header>
+
+  <!-- 主內容區域 -->
+  <main id="drop-zone" class="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5 transition-colors border-2 border-transparent rounded-2xl">
+
+    <!-- 拖放提示橫幅與目前檢視套件標題 -->
+    <div class="bg-ide-panel border border-ide-border rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div class="space-y-1">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-xs font-medium uppercase tracking-wider text-slate-400">目前分析目標</span>
+          <span id="badge-source-type" class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+            尚未上傳檔案
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h2 id="pkg-filename" class="text-lg sm:text-xl font-mono font-bold text-white break-all">
+            尚未選擇檔案
+          </h2>
+          <span id="pkg-id-tag" class="px-2.5 py-0.5 rounded-lg text-xs font-mono bg-slate-800 text-slate-300 border border-slate-700">
+            等待分析
+          </span>
+        </div>
+      </div>
+
+      <!-- 拖放上傳區域快捷提示 -->
+      <div class="flex items-center gap-3 px-4 py-2.5 rounded-xl bg-ide-surface/80 border border-dashed border-slate-600 text-xs text-slate-300">
+        <svg class="w-5 h-5 text-sky-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+        </svg>
+        <div>
+          <p class="font-medium text-slate-200">支援拖放本機檔案至頁面任意處</p>
+          <p class="text-slate-400">由瀏覽器載入並解析；本工具不會主動上傳檔案，但 CDN 會載入第三方程式庫</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 1. 頂部狀態與總覽卡片區 (KPI Cards) -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+      <!-- 卡片 1: 總檔案數 -->
+      <div class="bg-ide-panel border border-ide-border rounded-2xl p-4 flex flex-col justify-between">
+        <div class="flex items-center justify-between text-slate-400 text-xs font-medium">
+          <span>總檔案數量</span>
+          <span class="p-1.5 rounded-lg bg-sky-500/10 text-sky-400">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
+          </span>
+        </div>
+        <div class="mt-3">
+          <div id="kpi-total-files" class="text-2xl font-mono font-bold text-white">—</div>
+          <p id="kpi-folder-count" class="text-xs text-slate-400 mt-1">上傳檔案後顯示</p>
+        </div>
+      </div>
+
+      <!-- 卡片 2: 壓縮大小 -->
+      <div class="bg-ide-panel border border-ide-border rounded-2xl p-4 flex flex-col justify-between">
+        <div class="flex items-center justify-between text-slate-400 text-xs font-medium">
+          <span>壓縮套件大小</span>
+          <span class="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-400">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
+          </span>
+        </div>
+        <div class="mt-3">
+          <div id="kpi-compressed-size" class="text-2xl font-mono font-bold text-white">—</div>
+          <div id="kpi-size-badge" class="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-700/40 text-slate-400 border border-slate-600">
+            等待檔案分析
+          </div>
+        </div>
+      </div>
+
+      <!-- 卡片 3: 解壓總大小 -->
+      <div class="bg-ide-panel border border-ide-border rounded-2xl p-4 flex flex-col justify-between">
+        <div class="flex items-center justify-between text-slate-400 text-xs font-medium">
+          <span>解壓後總大小</span>
+          <span class="p-1.5 rounded-lg bg-violet-500/10 text-violet-400">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4" /></svg>
+          </span>
+        </div>
+        <div class="mt-3">
+          <div id="kpi-uncompressed-size" class="text-2xl font-mono font-bold text-white">—</div>
+          <p id="kpi-max-file" class="text-xs text-slate-400 mt-1 truncate">最大檔案：—</p>
+        </div>
+      </div>
+
+      <!-- 卡片 4: 偵測第三方 SDK -->
+      <div class="bg-ide-panel border border-ide-border rounded-2xl p-4 flex flex-col justify-between">
+        <div class="flex items-center justify-between text-slate-400 text-xs font-medium">
+          <span>偵測第三方 SDK / 引擎</span>
+          <span class="p-1.5 rounded-lg bg-amber-500/10 text-amber-400">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" /></svg>
+          </span>
+        </div>
+        <div class="mt-3">
+          <div id="kpi-sdk-count" class="text-2xl font-mono font-bold text-white">—</div>
+          <p id="kpi-sdk-summary" class="text-xs text-slate-400 mt-1 truncate">上傳後自動辨識</p>
+        </div>
+      </div>
+
+      <!-- 卡片 5: GitHub 上傳合規狀態 -->
+      <div id="kpi-compliance-card" class="bg-slate-800/40 border border-slate-600 rounded-2xl p-4 flex flex-col justify-between">
+        <div class="flex items-center justify-between text-slate-300 text-xs font-semibold">
+          <span>GitHub 上傳合規狀態</span>
+          <span id="kpi-compliance-icon" class="p-1.5 rounded-lg bg-slate-700/50 text-slate-400">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" /></svg>
+          </span>
+        </div>
+        <div class="mt-3">
+          <div id="kpi-compliance-title" class="text-base font-bold text-slate-300">尚未分析</div>
+          <p id="kpi-compliance-desc" class="text-xs text-slate-400 mt-1">上傳檔案後顯示分析結果</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 副檔名分布與偵測 SDK 標籤列 -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <!-- 檔案類型分布 -->
+      <div class="lg:col-span-6 bg-ide-panel border border-ide-border rounded-2xl p-4">
+        <div class="flex items-center justify-between mb-3">
+          <h3 class="text-sm font-semibold text-slate-200 flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-sky-400"></span>
+            檔案副檔名與容量占比分布
+          </h3>
+          <span class="text-xs text-slate-400">點擊標籤可快速篩選檔案</span>
+        </div>
+        <div id="ext-distribution" class="space-y-2.5">
+          <p class="text-xs text-slate-500">上傳檔案後顯示副檔名分布</p>
+        </div>
+      </div>
+
+      <!-- 偵測到的 SDK 與核心特徵 -->
+      <div class="lg:col-span-6 bg-ide-panel border border-ide-border rounded-2xl p-4 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-sm font-semibold text-slate-200 flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-amber-400"></span>
+              偵測到的引擎、第三方 SDK 與商業套件特徵
+            </h3>
+            <span class="text-xs text-slate-400">點擊可搜尋相關檔案</span>
+          </div>
+          <div id="sdk-badges-container" class="flex flex-wrap gap-2">
+            <p class="text-xs text-slate-500">上傳檔案後自動辨識第三方 SDK</p>
+          </div>
+        </div>
+        <div class="mt-4 pt-3 border-t border-ide-border text-xs text-slate-400 flex items-center justify-between">
+          <span>提示：商業遊戲 DEX 與資源受著作權保護，公開推送至 GitHub 可能觸發 DMCA 下架。</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 主工作區：左側目錄樹與檔案檢索器 + 右側技術檢查器面板 -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+
+      <!-- 左側：互動式目錄樹與檔案檢索器 (7欄) -->
+      <div class="lg:col-span-7 bg-ide-panel border border-ide-border rounded-2xl overflow-hidden flex flex-col">
+        <!-- 工具列：搜尋與副檔名篩選 -->
+        <div class="p-4 border-b border-ide-border bg-ide-surface/50 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-slate-100 flex items-center gap-2">
+              <svg class="w-4 h-4 text-sky-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
+              </svg>
+              <span>互動式目錄樹與檔案檢索器</span>
+            </h3>
+            <div class="flex items-center gap-2">
+              <button id="btn-expand-all" type="button" class="px-2.5 py-1 rounded-lg text-xs bg-ide-surface hover:bg-ide-hover text-slate-300 border border-ide-border transition cursor-pointer">
+                展開全部目錄
+              </button>
+              <button id="btn-collapse-all" type="button" class="px-2.5 py-1 rounded-lg text-xs bg-ide-surface hover:bg-ide-hover text-slate-300 border border-ide-border transition cursor-pointer">
+                全部收合
+              </button>
+            </div>
+          </div>
+
+          <!-- 搜尋框與篩選下拉 -->
+          <div class="flex flex-col sm:flex-row gap-2.5">
+            <div class="relative flex-1">
+              <svg class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+              </svg>
+              <input id="search-input" type="text" placeholder="搜尋檔名或路徑 (例如：classes.dex, UE4, gt4, firebase, Manifest)..."
+                class="w-full pl-9 pr-8 py-2 rounded-xl bg-ide-bg border border-ide-border text-xs sm:text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-500 font-mono" />
+              <button id="btn-clear-search" type="button" title="清除搜尋" class="hidden absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer">
+                ✕
+              </button>
+            </div>
+
+            <select id="ext-filter" class="px-3 py-2 rounded-xl bg-ide-bg border border-ide-border text-xs sm:text-sm text-slate-200 focus:outline-none focus:border-sky-500 font-mono cursor-pointer">
+              <option value="ALL">全部副檔名</option>
+              <option value=".dex">.dex (位元碼)</option>
+              <option value=".xml">.xml (清單與版面)</option>
+              <option value=".json">.json (設定檔)</option>
+              <option value=".properties">.properties (組態)</option>
+              <option value=".ttf,.otf">.ttf / .otf (字型)</option>
+              <option value=".png,.webp,.gif">.png / .gif (圖片)</option>
+              <option value=".js,.html">.js / .html (網頁腳本)</option>
+              <option value=".txt">.txt (規則與參數)</option>
+            </select>
+          </div>
+
+          <!-- 檢索統計資訊 -->
+          <div class="flex items-center justify-between text-xs text-slate-400">
+            <span id="filter-status-text">尚未載入檔案</span>
+            <span class="font-mono text-[11px]">點擊檔案檢視技術解析 ➔</span>
+          </div>
+        </div>
+
+        <!-- 目錄樹列表容器 -->
+        <div id="file-tree-container" class="h-[520px] overflow-y-auto p-2 font-mono text-xs select-none divide-y divide-ide-border/30">
+          <div class="h-full flex flex-col items-center justify-center text-slate-400 p-8 text-center">
+            <p class="text-sm font-medium text-slate-200">尚未載入任何檔案</p>
+            <p class="text-xs mt-2">請使用右上角「上傳 .APK / .ZIP」或將檔案拖放至此頁面</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右側：檔案技術檢查器面板 (5欄) -->
+      <div class="lg:col-span-5 bg-ide-panel border border-ide-border rounded-2xl overflow-hidden flex flex-col">
+        <div class="p-4 border-b border-ide-border bg-ide-surface/50 flex items-center justify-between">
+          <h3 class="text-sm font-bold text-slate-100 flex items-center gap-2">
+            <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
+            </svg>
+            <span>檔案技術用途與 Git 版控檢查器</span>
+          </h3>
+          <span class="text-[11px] font-mono text-slate-400">Inspector</span>
+        </div>
+
+        <div id="inspector-content" class="p-5 space-y-5 min-h-[520px] flex flex-col justify-between">
+          <!-- 預設顯示或動態更新選中檔案資訊 -->
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. GitHub 上傳風險評估與 .gitignore 產生器 -->
+    <section class="bg-ide-panel border border-ide-border rounded-2xl p-5 space-y-5">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-ide-border pb-4">
+        <div>
+          <h3 class="text-base font-bold text-white flex items-center gap-2">
+            <svg class="w-5 h-5 text-sky-400" fill="currentColor" viewBox="0 0 24 24">
+              <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+            </svg>
+            <span>GitHub 技術限制與上傳風險檢查 `.gitignore` 產生器</span>
+          </h3>
+          <p class="text-xs text-slate-400 mt-1">提供技術限制檢查與風險提示；不構成法律意見，也不能保證內容具有上傳授權</p>
+        </div>
+        <span class="px-3 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30 self-start sm:self-auto">
+          建議：僅分享自有或已獲授權內容
+        </span>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <!-- 左半部：技術檢核 vs 法規版權檢核 -->
+        <div class="lg:col-span-6 space-y-4">
+          <!-- 技術規格檢核 -->
+          <div class="bg-ide-surface/70 border border-ide-border rounded-xl p-4 space-y-3">
+            <div class="flex items-center justify-between">
+              <h4 class="text-sm font-semibold text-emerald-400 flex items-center gap-2">
+                <span>✓ 技術規格檢核（GitHub 平台限制）</span>
+              </h4>
+              <span id="tech-status-badge" class="text-xs font-mono px-2 py-0.5 rounded bg-slate-700/50 text-slate-400 border border-slate-600">尚未分析</span>
+            </div>
+            <ul id="tech-checklist" class="space-y-2 text-xs text-slate-300">
+              <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>單一檔案大小：</strong>上傳分析後，系統會檢查是否超過 GitHub 一般檔案限制（100 MB）。</span></li>
+              <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>儲存庫容量：</strong>請依專案用途控制倉庫大小，避免提交不必要的大型二進位檔。</span></li>
+              <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>檔案結構：</strong>上傳後可檢視檔案數量、目錄層級與路徑分布。</span></li>
+            </ul>
+          </div>
+
+          <!-- 法規與版權合規檢核 -->
+          <div id="legal-check-card" class="bg-slate-800/30 border border-slate-600 rounded-xl p-4 space-y-3">
+            <div class="flex items-center justify-between">
+              <h4 class="text-sm font-semibold text-slate-300 flex items-center gap-2">
+                <span>⚠ 法規、版權與 DMCA 風險檢核</span>
+              </h4>
+              <span id="legal-status-badge" class="text-xs font-mono px-2 py-0.5 rounded bg-slate-700/50 text-slate-400 border border-slate-600">尚未分析</span>
+            </div>
+            <ul id="legal-checklist" class="space-y-2 text-xs text-slate-300">
+              <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>著作權與授權：</strong>請確認程式碼、圖片、字型及其他資產均有權公開分享。</span></li>
+              <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>機密資訊：</strong>避免公開 API 金鑰、憑證、簽章檔、密碼及服務設定。</span></li>
+              <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>分析限制：</strong>自動檢查只能提供風險提示，不能取代人工審查或法律意見。</span></li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- 右半部：.gitignore 產生器 -->
+        <div class="lg:col-span-6 bg-ide-bg border border-ide-border rounded-xl p-4 flex flex-col justify-between">
+          <div class="space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 class="text-sm font-semibold text-slate-100 font-mono">.gitignore 建議範本（安全研究版）</h4>
+                <p class="text-xs text-slate-400">自動排除大型二進位、DEX 與官方資產，僅保留您撰寫的分析腳本與 Markdown 筆記</p>
+              </div>
+              <button id="btn-copy-gitignore" type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 transition flex items-center gap-1.5 cursor-pointer">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3" />
+                </svg>
+                <span>一鍵複製 .gitignore</span>
+              </button>
+            </div>
+
+            <pre id="gitignore-code" class="p-3.5 rounded-xl bg-[#07090d] border border-ide-border text-xs font-mono text-slate-300 overflow-x-auto leading-relaxed max-h-[290px] overflow-y-auto"># ==========================================
+# APK / 遊戲解包研究專案專用 .gitignore
+# 目的：排除商業版權檔案與大型二進位，僅保留自撰工具與筆記
+# ==========================================
+
+# 1. 原始安裝包與壓縮檔
+*.apk
+*.aab
+*.xapk
+*.zip
+*.7z
+*.rar
+
+# 2. Dalvik / ART 位元碼與原生函式庫
+*.dex
+*.odex
+*.vdex
+*.art
+*.so
+classes*.dex
+
+# 3. 遊戲官方資源、商業字型與編譯後 XML
+assets/
+res/
+lib/
+kotlin/
+org/
+generated-sources/
+AndroidManifest.xml
+resources.arsc
+
+# 4. 簽章資訊與第三方 SDK 機密組態
+META-INF/
+*agconnect-services.json
+*google-services.json
+*.bks
+*.jks
+*.keystore
+*.properties
+
+# 5. 保留您自己撰寫的分析腳本與研究報告
+!scripts/
+!tools/
+!docs/
+!README.md
+!*.py
+!*.js
+!*.md</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="border-t border-ide-border bg-ide-panel/60 py-4 px-6 text-center text-xs text-slate-500">
+    APK / ZIP 專案架構分析器 & GitHub 上傳合規檢測工具 · 所有檔案解析均於本地瀏覽器記憶體內完成
+  </footer>
+
+  <script>
+    // =========================================================================
+    // 2. 檔案技術解析知識庫 (Inspector Rules)
+    // =========================================================================
+    function analyzeFileMetadata(file) {
+      const p = file.path;
+      const lower = p.toLowerCase();
+      const name = p.split('/').pop();
+      const ext = name.includes('.') ? '.' + name.split('.').pop().toLowerCase() : '(無副檔名)';
+
+      let category = "一般套件資源";
+      let role = "Android 應用程式封裝內部標準檔案，用於維持套件結構與執行期資源索引。";
+      let sdkTag = "Android 標準結構";
+      // EXCLUDE = 建議排除 | CAUTION = 需人工確認 | SAFE = 通常可納入版控
+      let gitVerdict = "EXCLUDE";
+      let gitReason = "屬於編譯產物或第三方打包資產，不應直接納入公開 Git 儲存庫。";
+
+      if (name === "AndroidManifest.xml") {
+        category = "應用程式核心清單 (Binary XML)";
+        role = "Android 系統級組態清單，定義套件名稱、權限需求、Activity 入口、Service 與第三方 SDK 註冊資訊（目前為二進位編譯格式）。";
+        sdkTag = "Android Core";
+        gitVerdict = "EXCLUDE";
+        gitReason = "包含商業產品套件架構與編譯後二進位 XML，建議僅在本地反編譯分析，勿公開推送。";
+      } else if (/^classes\d*\.dex$/.test(name)) {
+        category = "Dalvik / ART 虛擬機執行檔 (MultiDex)";
+        role = `Android 編譯後的 Java/Kotlin 位元碼（${name}）。Android 應用程式可能因整合多個函式庫與第三方 SDK，超過單一 DEX 的方法數限制，因此拆分為多個 DEX 檔案。`;
+        sdkTag = "Android Runtime / MultiDex";
+        gitVerdict = "EXCLUDE";
+        gitReason = "核心商業程式碼編譯產物，受著作權法嚴格保護，公開散佈可能涉及授權或著作權風險，請先確認權利狀態。";
+      } else if (lower.includes("ue4commandline.txt")) {
+        category = "Unreal Engine 4 引擎啟動組態";
+        role = "虛幻引擎 4 (Unreal Engine 4) 執行期命令列參數設定檔，控制遊戲渲染管線、日誌等級與啟動初始化行為。";
+        sdkTag = "Unreal Engine 4";
+        gitVerdict = "EXCLUDE";
+        gitReason = "屬於商業遊戲引擎配置檔，應透過 .gitignore 排除。";
+      } else if (lower.includes("agconnect") || lower.includes("hmscore") || lower.includes("hms") || lower.includes("grs_sdk")) {
+        category = "華為 HMS Core / AppGallery Connect SDK";
+        role = "華為行動服務（HMS Core）組態、全球路由服務（GRS）與憑證（.bks），提供華為裝置登入、推播與應用內更新功能。";
+        sdkTag = "Huawei HMS Core";
+        gitVerdict = "EXCLUDE";
+        gitReason = "內含應用程式 AppID、專案金鑰與專有憑證檔案（agconnect-services.json），嚴禁公開上傳。";
+      } else if (lower.includes("gt4")) {
+        category = "極驗 GeeTest v4 行為驗證模組";
+        role = "極驗（GeeTest）第四代滑塊/無感人機驗證前端網頁資產（gt4.js / gt4-index.html），用於登入與帳號安全防機器人驗證。";
+        sdkTag = "GeeTest 極驗驗證";
+        gitVerdict = "EXCLUDE";
+        gitReason = "第三方商業風控驗證 SDK 資產，受商業授權條款限制。";
+      } else if (lower.includes("appsflyer")) {
+        category = "AppsFlyer 行動歸因與行銷分析 SDK";
+        role = "AppsFlyer 內部加密特徵與歸因追蹤設定，用於統計全球廣告投放轉換率與安裝來源分析。";
+        sdkTag = "AppsFlyer Attribution";
+        gitVerdict = "EXCLUDE";
+        gitReason = "第三方商業統計 SDK 內部資料檔，不屬於自撰程式碼。";
+      } else if (lower.includes("sobot")) {
+        category = "智齒科技 Sobot 線上客服系統 SDK";
+        role = "Sobot 客服 SDK 資源（含國際區號表 sobotphonecode.json 與客服對話介面動畫），提供遊戲內建客服工單與即時通訊支援。";
+        sdkTag = "Sobot 智齒客服";
+        gitVerdict = "EXCLUDE";
+        gitReason = "第三方商業客服 SDK 資源檔，建議排除。";
+      } else if (lower.includes("kr_plugin") || lower.includes("kr_sdk") || lower.includes("__ac")) {
+        category = "庫洛遊戲 Kuro SDK 帳號與安全模組";
+        role = "庫洛遊戲（Kuro Game）自研帳號登入、支付與反作弊安全檢測組態（kr_sdk_config.json / __acinfo.tsb）。";
+        sdkTag = "Kuro Game SDK";
+        gitVerdict = "EXCLUDE";
+        gitReason = "官方專有 SDK 組態與安全特徵檔，具有高度版權與安全敏感性。";
+      } else if (lower.includes("firebase") || lower.includes("play-services") || lower.includes("googleid")) {
+        category = "Google Play Services & Firebase SDK";
+        role = "Google 行動服務與 Firebase 版本標記檔案，支援 Google 帳號登入、FCM 推播通知、Analytics 數據分析與 Play Integrity 完整性驗證。";
+        sdkTag = "Google / Firebase";
+        gitVerdict = "EXCLUDE";
+        gitReason = "編譯期間自動產生的依賴版本中繼檔，無版控價值。";
+      } else if (lower.includes("facebook") || lower.includes("tiktok") || lower.includes("twitter") || lower.includes("nid-oauth")) {
+        category = "第三方社群登入與分享 SDK";
+        role = "支援 Facebook、TikTok、Twitter(X) 與 Naver (Nid-OAuth) 等全球社群帳號綁定與分享功能。";
+        sdkTag = "Social OAuth SDKs";
+        gitVerdict = "EXCLUDE";
+        gitReason = "外部依賴套件產物，不建議納入倉庫。";
+      } else if (ext === ".ttf" || ext === ".otf") {
+        category = "商用授權字型檔案 (TrueType / OpenType)";
+        role = `遊戲多語系 UI 顯示字型（如漢儀黑體 H7GBKHeavy、Motoya 日本字型、Kanit 泰文字型等），單檔體積高達 ${(file.size / 1024 / 1024).toFixed(2)} MB。`;
+        sdkTag = "Commercial Fonts";
+        gitVerdict = "EXCLUDE";
+        gitReason = "商業字型受嚴格字體版權授權保護，在 GitHub 公開散佈字型檔極易引發版權訴訟。";
+      } else if (p.startsWith("META-INF/")) {
+        category = "JAR / APK 中繼資料與 Kotlin 模組索引";
+        role = "存放 AndroidX 函式庫版本號、Kotlin 反射模組中繼資料（.kotlin_module）與 Java SPI 服務註冊資訊。";
+        sdkTag = "AndroidX / Kotlin";
+        gitVerdict = "EXCLUDE";
+        gitReason = "編譯打包產生的中繼目錄，應於 .gitignore 中完整忽略。";
+      } else if (p.startsWith("res/")) {
+        category = "Android 編譯資源檔 (Resources)";
+        role = "包含介面版面配置（XML）、圖示（PNG）與動畫定義。打包後 XML 均已轉換為二進位 AXML 格式。";
+        sdkTag = "Android Resources";
+        gitVerdict = "EXCLUDE";
+        gitReason = "大量零碎圖片與編譯後 XML 會造成 Git 倉庫膨脹且無閱讀價值。";
+      } else if (p.startsWith("org/apache") || p.startsWith("org/spongycastle")) {
+        category = "Apache Commons / SpongyCastle 開源函式庫資源";
+        role = "Apache Commons Codec 語音編碼規則表與 SpongyCastle（Android 版 BouncyCastle）X.509 憑證驗證訊息檔。";
+        sdkTag = "Open Source Libs";
+        gitVerdict = "EXCLUDE";
+        gitReason = "已打包進 APK 的第三方開源庫資源，無須重複上傳。";
+      } else if (/\.(md|txt|py|js|ts|json)$/i.test(name) && !lower.includes("agconnect") && !lower.includes("google-services")) {
+        // 常見自撰分析腳本／筆記，給予較寬鬆建議
+        category = "可能為分析腳本或文件";
+        role = "文字／腳本檔，若為您自行撰寫的分析工具或研究筆記，通常可納入版控。";
+        sdkTag = "User Scripts / Docs";
+        gitVerdict = "CAUTION";
+        gitReason = "請確認此檔案確實為您自己撰寫、且不含機密金鑰或商業資產後再納入公開倉庫。";
+      }
+
+      return { category, role, sdkTag, gitVerdict, gitReason, ext, name };
+    }
+
+    // =========================================================================
+    // 3. SDK 偵測引擎：自動掃描檔案列表中的第三方 SDK 特徵
+    // =========================================================================
+    function detectSDKs(files) {
+      const rules = [
+        { name: "Unreal Engine 4", keyword: "ue4", color: "sky", desc: "虛幻引擎 4 啟動組態" },
+        { name: "Kuro Game SDK", keyword: "kr_sdk", color: "indigo", desc: "庫洛自研帳號與安全模組" },
+        { name: "Huawei HMS Core", keyword: "hmscore", color: "rose", desc: "華為行動服務與 GRS 路由" },
+        { name: "Firebase & Google Play", keyword: "firebase", color: "amber", desc: "Google 登入、推播與分析" },
+        { name: "AppsFlyer", keyword: "appsflyer", color: "emerald", desc: "全球行動廣告歸因追蹤" },
+        { name: "GeeTest 極驗 v4", keyword: "gt4", color: "violet", desc: "行為驗證與人機風控" },
+        { name: "Sobot 智齒客服", keyword: "sobot", color: "cyan", desc: "遊戲內建線上客服系統" },
+        { name: "Facebook SDK", keyword: "facebook", color: "blue", desc: "FB 社群登入與分享" },
+        { name: "TikTok Open SDK", keyword: "tiktok", color: "pink", desc: "TikTok 授權與內容分享" },
+        { name: "Naver Nid-OAuth", keyword: "nid-oauth", color: "teal", desc: "韓國 Naver 帳號登入" },
+        { name: "Kotlin Coroutines / OkHttp", keyword: "okhttp", color: "purple", desc: "非同步協程與網路請求庫" },
+        { name: "SpongyCastle Crypto", keyword: "spongycastle", color: "orange", desc: "X.509 憑證與加密元件" }
+      ];
+
+      const detected = [];
+      for (const rule of rules) {
+        const matchedCount = files.filter(f => f.path.toLowerCase().includes(rule.keyword)).length;
+        if (matchedCount > 0) {
+          detected.push({ ...rule, count: matchedCount });
+        }
+      }
+      return detected;
+    }
+
+    // =========================================================================
+    // 4. 全域狀態管理與輔助工具
+    // =========================================================================
+    let appState = {
+      dataset: null,
+      filteredFiles: [],
+      expandedDirs: new Set(),
+      selectedFile: null,
+      searchQuery: "",
+      extFilter: "ALL"
+    };
+
+    // 將使用者提供的檔名／路徑安全地放入 HTML。
+    function escapeHTML(value) {
+      return String(value ?? "").replace(/[&<>"']/g, ch => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[ch]);
+    }
+    function safeArg(value) {
+      return encodeURIComponent(String(value ?? ""));
+    }
+
+    function formatBytes(bytes) {
+      if (bytes === 0) return "0 B";
+      const k = 1024;
+      const sizes = ["B", "KB", "MB", "GB"];
+      const i = Math.floor(Math.log(bytes) / Math.log(k));
+      return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
+    }
+
+    function showToast(message, type = "info") {
+      const container = document.getElementById("toast-container");
+      const toast = document.createElement("div");
+      const styles = {
+        info: "bg-ide-surface border-sky-500/40 text-sky-200",
+        success: "bg-emerald-950/90 border-emerald-500/50 text-emerald-200",
+        warning: "bg-amber-950/90 border-amber-500/50 text-amber-200"
+      };
+      toast.className = `pointer-events-auto px-4 py-3 rounded-xl border shadow-xl text-xs font-medium flex items-center gap-2 transition-all duration-300 ${styles[type] || styles.info}`;
+      const toastText = document.createElement("span");
+      toastText.textContent = message;
+      toast.appendChild(toastText);
+      container.appendChild(toast);
+      setTimeout(() => {
+        toast.style.opacity = "0";
+        toast.style.transform = "translateY(8px)";
+        setTimeout(() => toast.remove(), 300);
+      }, 3200);
+    }
+
+    // =========================================================================
+    // 5. 渲染各視覺區塊
+    // =========================================================================
+    function renderDashboard() {
+      const ds = appState.dataset;
+      if (!ds) return;
+
+      // 頂部標題資訊
+      document.getElementById("pkg-filename").textContent = ds.archiveName;
+      document.getElementById("pkg-id-tag").textContent = ds.packageId;
+      document.getElementById("badge-source-type").textContent =
+        `本機即時解析檔案 (${ds.files.length.toLocaleString()} 筆)`;
+
+      // KPI 卡片 1 & 2 & 3
+      document.getElementById("kpi-total-files").textContent = `${ds.files.length.toLocaleString()} 個`;
+      const topDirs = new Set(ds.files.map(f => f.path.includes("/") ? f.path.split("/")[0] : "(根目錄)"));
+      document.getElementById("kpi-folder-count").textContent = `涵蓋 ${topDirs.size} 個頂層目錄結構`;
+
+      document.getElementById("kpi-compressed-size").textContent = formatBytes(ds.compressedSize);
+      document.getElementById("kpi-uncompressed-size").textContent = formatBytes(ds.uncompressedSize);
+
+      // 找出最大單檔
+      let maxFile = ds.files[0] || { path: "無", size: 0 };
+      for (const f of ds.files) {
+        if (f.size > maxFile.size) maxFile = f;
+      }
+      const maxFileName = maxFile.path.split("/").pop();
+      document.getElementById("kpi-max-file").textContent = `最大單檔：${maxFileName} (${formatBytes(maxFile.size)})`;
+
+      // 判斷單檔是否超過 100MB
+      const over100MB = maxFile.size > 100 * 1024 * 1024;
+      const sizeBadge = document.getElementById("kpi-size-badge");
+      if (over100MB) {
+        sizeBadge.className = "inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30";
+        sizeBadge.textContent = "✕ 存在超過 100 MB 單檔";
+      } else {
+        sizeBadge.className = "inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30";
+        sizeBadge.textContent = "✓ 單檔上限 100 MB 通過";
+      }
+
+      // KPI 卡片 4：偵測第三方 SDK
+      const sdks = detectSDKs(ds.files);
+      document.getElementById("kpi-sdk-count").textContent = `${sdks.length} 組套件`;
+      document.getElementById("kpi-sdk-summary").textContent = sdks.length > 0
+        ? sdks.slice(0, 4).map(s => s.name).join(", ") + (sdks.length > 4 ? "..." : "")
+        : "未偵測到常見商業第三方 SDK";
+
+      // KPI 卡片 5：合規狀態（已修正邏輯）
+      const hasDex = ds.files.some(f => f.path.endsWith(".dex") || f.path === "AndroidManifest.xml");
+      const hasSensitive = sdks.length > 0 || hasDex;
+      const compCard = document.getElementById("kpi-compliance-card");
+      const compTitle = document.getElementById("kpi-compliance-title");
+      const compDesc = document.getElementById("kpi-compliance-desc");
+
+      if (hasSensitive) {
+        compCard.className = "bg-amber-950/25 border border-amber-500/40 rounded-2xl p-4 flex flex-col justify-between";
+        compTitle.className = "text-base font-bold text-amber-300";
+        compDesc.className = "text-xs text-amber-200/80 mt-1";
+        compTitle.textContent = "不建議公開上架";
+        compDesc.textContent = over100MB
+          ? "單檔超限且具版權／授權風險"
+          : "偵測到需人工確認的版權或授權風險";
+      } else {
+        compCard.className = "bg-emerald-950/20 border border-emerald-500/30 rounded-2xl p-4 flex flex-col justify-between";
+        compTitle.className = "text-base font-bold text-emerald-300";
+        compDesc.className = "text-xs text-emerald-200/80 mt-1";
+        compTitle.textContent = "請確認授權後上傳";
+        compDesc.textContent = "未偵測到典型 APK 位元碼，仍須人工確認檔案授權";
+      }
+
+      // 動態更新技術規格檢核
+      renderTechChecklist(ds, maxFile, over100MB);
+
+      // 動態更新法規風險檢核
+      renderLegalChecklist(hasSensitive, sdks, hasDex);
+
+      renderExtensionDistribution(ds.files, ds.uncompressedSize);
+      renderSDKBadges(sdks);
+      applyFiltersAndRenderTree();
+    }
+
+    function renderTechChecklist(ds, maxFile, over100MB) {
+      const badge = document.getElementById("tech-status-badge");
+      const list = document.getElementById("tech-checklist");
+      const maxName = maxFile.path.split("/").pop();
+
+      const allPass = !over100MB && ds.uncompressedSize < 1024 * 1024 * 1024;
+
+      if (allPass) {
+        badge.className = "text-xs font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20";
+        badge.textContent = "全數通過";
+      } else {
+        badge.className = "text-xs font-mono px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30";
+        badge.textContent = "有項目未通過";
+      }
+
+      list.innerHTML = `
+        <li class="flex items-start gap-2">
+          <span class="${over100MB ? "text-rose-400" : "text-emerald-400"} font-bold mt-0.5">${over100MB ? "✕" : "✓"}</span>
+          <span><strong>單一檔案上限（&lt; 100 MB）：</strong>目前最大檔案為 <code class="text-sky-300">${escapeHTML(maxName)} (${formatBytes(maxFile.size)})</code>${over100MB ? "，已超過 GitHub 單檔 100 MB 限制，需使用 Git LFS 或排除。" : "，遠低於 GitHub 單檔 100 MB 強制阻擋線。"}</span>
+        </li>
+        <li class="flex items-start gap-2">
+          <span class="${ds.uncompressedSize >= 1024 * 1024 * 1024 ? "text-rose-400" : "text-emerald-400"} font-bold mt-0.5">${ds.uncompressedSize >= 1024 * 1024 * 1024 ? "✕" : "✓"}</span>
+          <span><strong>儲存庫建議總容量（&lt; 1 GB）：</strong>解壓總大小為 <code class="text-sky-300">${formatBytes(ds.uncompressedSize)}</code>，壓縮包為 <code class="text-sky-300">${formatBytes(ds.compressedSize)}</code>。</span>
+        </li>
+        <li class="flex items-start gap-2">
+          <span class="text-emerald-400 font-bold mt-0.5">✓</span>
+          <span><strong>檔案數量與路徑：</strong>共 <code class="text-sky-300">${ds.files.length.toLocaleString()} 個</code> 檔案，可正常建立 Git 索引。</span>
+        </li>
+      `;
+    }
+
+    function renderLegalChecklist(hasSensitive, sdks, hasDex) {
+      const card = document.getElementById("legal-check-card");
+      const badge = document.getElementById("legal-status-badge");
+      const list = document.getElementById("legal-checklist");
+
+      if (hasSensitive) {
+        card.className = "bg-amber-950/20 border border-amber-500/35 rounded-xl p-4 space-y-3";
+        badge.className = "text-xs font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30";
+        badge.textContent = "高風險警告";
+
+        const sdkNames = sdks.slice(0, 5).map(s => s.name).join("、") || "第三方 SDK";
+        list.innerHTML = `
+          <li class="flex items-start gap-2">
+            <span class="text-amber-400 font-bold mt-0.5">!</span>
+            <span><strong>商業程式碼與位元碼：</strong>${hasDex ? "偵測到 <code class=\"text-amber-200\">.dex</code> / <code class=\"text-amber-200\">AndroidManifest.xml</code>，屬編譯後商業產物，受著作權法保護。" : "未偵測到典型 DEX，但仍請確認是否含有受保護內容。"}</span>
+          </li>
+          <li class="flex items-start gap-2">
+            <span class="text-amber-400 font-bold mt-0.5">!</span>
+            <span><strong>第三方 SDK 與服務設定：</strong>偵測到 ${escapeHTML(sdkNames)} 等特徵，公開倉庫可能觸發安全掃描或授權爭議。</span>
+          </li>
+          <li class="flex items-start gap-2">
+            <span class="text-amber-400 font-bold mt-0.5">!</span>
+            <span><strong>分析限制：</strong>自動檢查只能提供風險提示，不能取代人工審查或法律意見。請僅分享自有或已獲授權內容。</span>
+          </li>
+        `;
+      } else {
+        card.className = "bg-slate-800/30 border border-slate-600 rounded-xl p-4 space-y-3";
+        badge.className = "text-xs font-mono px-2 py-0.5 rounded bg-slate-700/50 text-slate-400 border border-slate-600";
+        badge.textContent = "需人工確認";
+        list.innerHTML = `
+          <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>著作權與授權：</strong>請確認程式碼、圖片、字型及其他資產均有權公開分享。</span></li>
+          <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>機密資訊：</strong>避免公開 API 金鑰、憑證、簽章檔、密碼及服務設定。</span></li>
+          <li class="flex items-start gap-2"><span class="text-slate-400 mt-0.5">•</span><span><strong>分析限制：</strong>自動檢查只能提供風險提示，不能取代人工審查或法律意見。</span></li>
+        `;
+      }
+    }
+
+    function renderExtensionDistribution(files, totalBytes) {
+      const extMap = {};
+      for (const f of files) {
+        const name = f.path.split("/").pop();
+        const ext = name.includes(".") ? "." + name.split(".").pop().toLowerCase() : "(無副檔名)";
+        if (!extMap[ext]) extMap[ext] = { count: 0, size: 0 };
+        extMap[ext].count++;
+        extMap[ext].size += f.size;
+      }
+
+      const sorted = Object.entries(extMap)
+        .sort((a, b) => b[1].size - a[1].size)
+        .slice(0, 5);
+
+      const container = document.getElementById("ext-distribution");
+      if (sorted.length === 0) {
+        container.innerHTML = '<p class="text-xs text-slate-500">無檔案資料</p>';
+        return;
+      }
+      container.innerHTML = sorted.map(([ext, info]) => {
+        const pct = totalBytes > 0 ? Math.max(1, ((info.size / totalBytes) * 100)).toFixed(1) : 0;
+        return `
+          <div class="group cursor-pointer" onclick="quickFilterByExt(decodeURIComponent('${safeArg(ext)}'))">
+            <div class="flex items-center justify-between text-xs mb-1">
+              <div class="flex items-center gap-2">
+                <span class="font-mono font-semibold text-sky-300 group-hover:underline">${escapeHTML(ext)}</span>
+                <span class="text-slate-400">(${info.count.toLocaleString()} 個檔案)</span>
+              </div>
+              <div class="font-mono text-slate-300">
+                ${formatBytes(info.size)} <span class="text-slate-500">(${pct}%)</span>
+              </div>
+            </div>
+            <div class="w-full h-1.5 bg-ide-bg rounded-full overflow-hidden">
+              <div class="h-full bg-gradient-to-r from-sky-500 to-indigo-400 rounded-full transition-all duration-500" style="width: ${pct}%"></div>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderSDKBadges(sdks) {
+      const container = document.getElementById("sdk-badges-container");
+      if (sdks.length === 0) {
+        container.innerHTML = `<span class="text-xs text-slate-400">未偵測到已知第三方商業 SDK 特徵。</span>`;
+        return;
+      }
+      container.innerHTML = sdks.map(sdk => `
+        <button type="button" onclick="quickSearchKeyword('${sdk.keyword}')"
+          class="px-2.5 py-1.5 rounded-xl bg-ide-surface hover:bg-ide-hover border border-ide-border text-left transition flex items-center gap-2 cursor-pointer group">
+          <span class="w-2 h-2 rounded-full bg-amber-400 group-hover:scale-125 transition-transform"></span>
+          <div>
+            <div class="text-xs font-semibold text-slate-200">${escapeHTML(sdk.name)}</div>
+            <div class="text-[10px] text-slate-400">${escapeHTML(sdk.desc)} · ${sdk.count} 筆</div>
+          </div>
+        </button>
+      `).join("");
+    }
+
+    // =========================================================================
+    // 6. 目錄樹構建與互動篩選
+    // =========================================================================
+    function applyFiltersAndRenderTree() {
+      const ds = appState.dataset;
+      if (!ds) return;
+
+      const query = appState.searchQuery.trim().toLowerCase();
+      const extMode = appState.extFilter;
+
+      appState.filteredFiles = ds.files.filter(f => {
+        const lowerPath = f.path.toLowerCase();
+        if (query && !lowerPath.includes(query)) return false;
+
+        if (extMode !== "ALL") {
+          const allowedExts = extMode.split(",");
+          if (!allowedExts.some(ext => lowerPath.endsWith(ext))) return false;
+        }
+        return true;
+      });
+
+      document.getElementById("filter-status-text").textContent =
+        `顯示 ${appState.filteredFiles.length.toLocaleString()} / ${ds.files.length.toLocaleString()} 個檔案`;
+
+      renderTreeNodes();
+    }
+
+    function buildTreeStructure(files) {
+      const root = { name: "root", path: "", dirs: {}, files: [], totalSize: 0, fileCount: 0 };
+
+      for (const file of files) {
+        const parts = file.path.split("/");
+        let current = root;
+        current.totalSize += file.size;
+        current.fileCount++;
+
+        for (let i = 0; i < parts.length - 1; i++) {
+          const dirName = parts[i];
+          const dirPath = parts.slice(0, i + 1).join("/");
+          if (!current.dirs[dirName]) {
+            current.dirs[dirName] = {
+              name: dirName,
+              path: dirPath,
+              dirs: {},
+              files: [],
+              totalSize: 0,
+              fileCount: 0
+            };
+          }
+          current = current.dirs[dirName];
+          current.totalSize += file.size;
+          current.fileCount++;
+        }
+
+        current.files.push(file);
+      }
+      return root;
+    }
+
+    function renderTreeNodes() {
+      const container = document.getElementById("file-tree-container");
+      const files = appState.filteredFiles;
+
+      if (files.length === 0) {
+        container.innerHTML = `
+          <div class="h-full flex flex-col items-center justify-center text-slate-400 p-8 text-center">
+            <p class="text-sm font-medium text-slate-300">目前沒有可顯示的檔案</p>
+            <p class="text-xs mt-1">請先上傳 APK、ZIP、AAB 或 JAR 檔案，或調整篩選條件</p>
+          </div>
+        `;
+        return;
+      }
+
+      const treeRoot = buildTreeStructure(files);
+      const isSearching = appState.searchQuery.trim().length > 0 || appState.extFilter !== "ALL";
+      const htmlChunks = [];
+
+      function renderNode(node, depth) {
+        const dirNames = Object.keys(node.dirs).sort((a, b) => a.localeCompare(b));
+        const sortedFiles = [...node.files].sort((a, b) => a.path.localeCompare(b.path));
+
+        // 渲染子資料夾
+        for (const dName of dirNames) {
+          const dirObj = node.dirs[dName];
+          const isExpanded = isSearching || appState.expandedDirs.has(dirObj.path);
+          const paddingLeft = depth * 16 + 8;
+
+          htmlChunks.push(`
+            <div onclick="toggleDirectory(decodeURIComponent('${safeArg(dirObj.path)}'))"
+              style="padding-left: ${paddingLeft}px"
+              class="flex items-center justify-between py-1.5 pr-3 rounded-lg hover:bg-ide-hover cursor-pointer transition text-slate-200">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-slate-400 w-3.5 text-center">${isExpanded ? "▾" : "▸"}</span>
+                <svg class="w-4 h-4 text-sky-400 shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                  <path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z" />
+                </svg>
+                <span class="font-semibold truncate">${escapeHTML(dirObj.name)}/</span>
+                <span class="text-[10px] text-slate-500">(${dirObj.fileCount})</span>
+              </div>
+              <span class="text-[11px] text-slate-400 shrink-0 ml-2">${formatBytes(dirObj.totalSize)}</span>
+            </div>
+          `);
+
+          if (isExpanded) {
+            renderNode(dirObj, depth + 1);
+          }
+        }
+
+        // 渲染檔案 (為確保流暢度，單一資料夾一次最多顯示 120 筆)
+        const maxDisplay = isSearching ? 200 : 120;
+        const visibleFiles = sortedFiles.slice(0, maxDisplay);
+
+        for (const file of visibleFiles) {
+          const fileName = file.path.split("/").pop();
+          const paddingLeft = depth * 16 + 24;
+          const isSelected = appState.selectedFile && appState.selectedFile.path === file.path;
+          const isDex = fileName.endsWith(".dex") || fileName === "AndroidManifest.xml";
+
+          htmlChunks.push(`
+            <div onclick="selectFile(decodeURIComponent('${safeArg(file.path)}'))"
+              style="padding-left: ${paddingLeft}px"
+              class="flex items-center justify-between py-1.5 pr-3 rounded-lg cursor-pointer transition ${
+                isSelected
+                  ? "bg-sky-500/20 text-sky-200 border border-sky-500/40"
+                  : "hover:bg-ide-hover/80 text-slate-300"
+              }">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-1.5 h-1.5 rounded-full shrink-0 ${isDex ? "bg-amber-400" : "bg-slate-500"}"></span>
+                <span class="truncate ${isDex ? "text-amber-200 font-medium" : ""}">${escapeHTML(fileName)}</span>
+              </div>
+              <span class="text-[11px] text-slate-400 shrink-0 ml-2">${formatBytes(file.size)}</span>
+            </div>
+          `);
+        }
+
+        if (sortedFiles.length > maxDisplay) {
+          const paddingLeft = depth * 16 + 24;
+          htmlChunks.push(`
+            <div style="padding-left: ${paddingLeft}px" class="py-1.5 text-[11px] text-slate-500 italic">
+              ... 還有 ${sortedFiles.length - maxDisplay} 個同類型檔案（可使用上方搜尋框精準檢索）
+            </div>
+          `);
+        }
+      }
+
+      renderNode(treeRoot, 0);
+      container.innerHTML = htmlChunks.join("");
+    }
+
+    window.toggleDirectory = function(dirPath) {
+      if (appState.expandedDirs.has(dirPath)) {
+        appState.expandedDirs.delete(dirPath);
+      } else {
+        appState.expandedDirs.add(dirPath);
+      }
+      renderTreeNodes();
+    };
+
+    window.selectFile = function(filePath) {
+      if (!appState.dataset) return;
+      const file = appState.dataset.files.find(f => f.path === filePath);
+      if (!file) {
+        showToast(`找不到檔案：${filePath}`, "warning");
+        return;
+      }
+      appState.selectedFile = file;
+      renderTreeNodes();
+      renderInspector(file);
+    };
+
+    window.quickFilterByExt = function(ext) {
+      const select = document.getElementById("ext-filter");
+      const options = Array.from(select.options).map(o => o.value);
+      const matched = options.find(opt => opt.split(",").includes(ext));
+      if (matched) {
+        select.value = matched;
+        appState.extFilter = matched;
+      } else {
+        select.value = "ALL";
+        appState.extFilter = "ALL";
+        appState.searchQuery = ext;
+        document.getElementById("search-input").value = ext;
+        document.getElementById("btn-clear-search").classList.remove("hidden");
+      }
+      applyFiltersAndRenderTree();
+      showToast(`已篩選副檔名：${ext}`, "info");
+    };
+
+    window.quickSearchKeyword = function(keyword) {
+      const input = document.getElementById("search-input");
+      input.value = keyword;
+      appState.searchQuery = keyword;
+      document.getElementById("btn-clear-search").classList.remove("hidden");
+      applyFiltersAndRenderTree();
+      showToast(`已檢索關鍵字：${keyword}`, "info");
+    };
+
+    // =========================================================================
+    // 7. 右側技術檢查器面板渲染（已使用 gitVerdict）
+    // =========================================================================
+    function renderInspector(file) {
+      const container = document.getElementById("inspector-content");
+      if (!file) {
+        container.innerHTML = `
+          <div class="h-full flex flex-col items-center justify-center text-center text-slate-400 py-16">
+            <p class="text-sm font-medium text-slate-300">尚未選取檔案</p>
+            <p class="text-xs mt-1">上傳 APK、ZIP、AAB 或 JAR 後，點擊左側檔案即可檢視詳細技術分析</p>
+          </div>
+        `;
+        return;
+      }
+
+      const info = analyzeFileMetadata(file);
+      const isOver100MB = file.size > 100 * 1024 * 1024;
+
+      // 根據 gitVerdict 決定樣式
+      let verdictLabel = "⚠ 建議透過 .gitignore 排除";
+      let verdictBoxClass = "bg-amber-950/20 border border-amber-500/35";
+      let verdictTextClass = "text-amber-300";
+      let reasonClass = "text-amber-100/85";
+
+      if (info.gitVerdict === "SAFE") {
+        verdictLabel = "✓ 通常可納入版控";
+        verdictBoxClass = "bg-emerald-950/20 border border-emerald-500/35";
+        verdictTextClass = "text-emerald-300";
+        reasonClass = "text-emerald-100/85";
+      } else if (info.gitVerdict === "CAUTION") {
+        verdictLabel = "△ 需人工確認後再納入";
+        verdictBoxClass = "bg-sky-950/20 border border-sky-500/35";
+        verdictTextClass = "text-sky-300";
+        reasonClass = "text-sky-100/85";
+      }
+
+      // 快速檢查按鈕：只顯示目前套件中真實存在的檔案
+      const quickTargets = [
+        { path: "AndroidManifest.xml", label: "Manifest" },
+        { path: "classes.dex", label: "classes.dex" },
+        { path: "assets/UE4CommandLine.txt", label: "UE4參數" },
+        { path: "assets/agconnect-services.json", label: "HMS設定" }
+      ];
+      const existingQuick = quickTargets.filter(t =>
+        appState.dataset && appState.dataset.files.some(f => f.path === t.path)
+      );
+
+      const quickButtonsHtml = existingQuick.length > 0
+        ? existingQuick.map(t =>
+            `<button type="button" onclick="selectFile('${t.path}')" class="px-2 py-1 rounded-lg text-[11px] font-mono bg-ide-surface hover:bg-ide-hover text-slate-300 border border-ide-border cursor-pointer">${escapeHTML(t.label)}</button>`
+          ).join("")
+        : `<span class="text-[11px] text-slate-500">目前套件無常見關鍵檔案</span>`;
+
+      container.innerHTML = `
+        <div class="space-y-5">
+          <!-- 檔案名稱與完整路徑 -->
+          <div class="bg-ide-bg border border-ide-border rounded-xl p-3.5 space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="px-2 py-0.5 rounded text-[11px] font-mono bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                ${escapeHTML(info.sdkTag)}
+              </span>
+              <span class="text-xs font-mono font-semibold text-slate-300">${formatBytes(file.size)}</span>
+            </div>
+            <h4 class="text-base font-mono font-bold text-white break-all pt-1">${escapeHTML(info.name)}</h4>
+            <p class="text-xs font-mono text-slate-400 break-all">路徑：/${escapeHTML(file.path)}</p>
+          </div>
+
+          <!-- 技術類別與用途解析 -->
+          <div class="space-y-2">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-400">技術分類與架構用途</div>
+            <div class="bg-ide-surface/60 border border-ide-border rounded-xl p-3.5 space-y-2">
+              <div class="text-sm font-semibold text-sky-300">${escapeHTML(info.category)}</div>
+              <p class="text-xs text-slate-300 leading-relaxed">${escapeHTML(info.role)}</p>
+            </div>
+          </div>
+
+          <!-- Git 版控與 GitHub 上傳建議（已依 gitVerdict 變色） -->
+          <div class="space-y-2">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-400">Git 版控與合規建議</div>
+            <div class="${verdictBoxClass} rounded-xl p-3.5 space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-bold ${verdictTextClass} flex items-center gap-1.5">
+                  <span>${verdictLabel}</span>
+                </span>
+                <span class="text-[11px] font-mono ${isOver100MB ? "text-rose-400" : "text-emerald-400"}">
+                  ${isOver100MB ? "超過 100MB 上限" : "單檔體積合規"}
+                </span>
+              </div>
+              <p class="text-xs ${reasonClass} leading-relaxed">${escapeHTML(info.gitReason)}</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部快速檢查按鈕列 -->
+        <div class="pt-4 border-t border-ide-border flex flex-wrap items-center justify-between gap-2">
+          <span class="text-[11px] text-slate-400">快速檢視關鍵檔案：</span>
+          <div class="flex flex-wrap gap-1.5">
+            ${quickButtonsHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 8. 本機 .APK / .ZIP 檔案即時解析 (JSZip)
+    // =========================================================================
+    async function handleLocalArchiveFile(file) {
+      if (!file) return;
+      if (file.size > 500 * 1024 * 1024) {
+        showToast("檔案超過 500 MiB，為避免瀏覽器記憶體不足，已停止解析。", "warning");
+        return;
+      }
+      showToast(`正在本地解析「${file.name}」，請稍候...`, "info");
+
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const zip = await JSZip.loadAsync(arrayBuffer);
+        const parsedFiles = [];
+        let totalUncompressed = 0;
+
+        zip.forEach((relativePath, zipEntry) => {
+          if (!zipEntry.dir) {
+            const uncompressedSize = (zipEntry._data && typeof zipEntry._data.uncompressedSize === "number")
+              ? zipEntry._data.uncompressedSize
+              : 0;
+            parsedFiles.push({
+              path: relativePath,
+              size: uncompressedSize
+            });
+            totalUncompressed += uncompressedSize;
+          }
+        });
+
+        // 嘗試從檔名推斷套件名稱
+        const cleanPkg = file.name.replace(/^__-/, "").replace(/\.(zip|apk|aab|jar)$/i, "");
+
+        appState.dataset = {
+          archiveName: file.name,
+          packageId: cleanPkg || "custom.android.package",
+          compressedSize: file.size,
+          uncompressedSize: totalUncompressed,
+          files: parsedFiles
+        };
+
+        appState.searchQuery = "";
+        appState.extFilter = "ALL";
+        document.getElementById("search-input").value = "";
+        document.getElementById("ext-filter").value = "ALL";
+        document.getElementById("btn-clear-search").classList.add("hidden");
+
+        // 預設展開第一層目錄並選取第一個重要檔案
+        const firstDirs = new Set();
+        parsedFiles.slice(0, 50).forEach(f => {
+          if (f.path.includes("/")) firstDirs.add(f.path.split("/")[0]);
+        });
+        appState.expandedDirs = firstDirs;
+
+        const defaultSelect = parsedFiles.find(f => f.path === "AndroidManifest.xml")
+          || parsedFiles.find(f => f.path === "classes.dex")
+          || parsedFiles[0]
+          || null;
+        appState.selectedFile = defaultSelect;
+
+        renderDashboard();
+        renderInspector(defaultSelect);
+        showToast(`成功解析 ${parsedFiles.length.toLocaleString()} 個檔案！`, "success");
+      } catch (err) {
+        console.error(err);
+        showToast("解析失敗：請確認上傳的是有效的 .zip 或 .apk 壓縮封裝檔。", "warning");
+      }
+    }
+
+    // =========================================================================
+    // 9. 事件綁定與初始化
+    // =========================================================================
+    document.addEventListener("DOMContentLoaded", () => {
+      // 初始畫面保持空白，等待使用者上傳自己的 APK／ZIP／AAB／JAR
+      document.getElementById("pkg-filename").textContent = "尚未選擇檔案";
+      document.getElementById("pkg-id-tag").textContent = "等待分析";
+      document.getElementById("badge-source-type").textContent = "尚未上傳檔案";
+      document.getElementById("filter-status-text").textContent = "尚未載入檔案";
+      document.getElementById("file-tree-container").innerHTML = `
+        <div class="h-full flex flex-col items-center justify-center text-slate-400 p-8 text-center">
+          <p class="text-sm font-medium text-slate-200">尚未載入任何檔案</p>
+          <p class="text-xs mt-2">請使用右上角「上傳 .APK / .ZIP」或將檔案拖放至此頁面</p>
+        </div>`;
+      document.getElementById("ext-distribution").innerHTML = '<p class="text-xs text-slate-500">上傳檔案後顯示副檔名分布</p>';
+      document.getElementById("sdk-badges-container").innerHTML = '<p class="text-xs text-slate-500">上傳檔案後自動辨識第三方 SDK</p>';
+      renderInspector(null);
+
+      // 檔案選擇器
+      document.getElementById("file-input").addEventListener("change", (e) => {
+        if (e.target.files && e.target.files[0]) {
+          handleLocalArchiveFile(e.target.files[0]);
+          e.target.value = "";
+        }
+      });
+
+      // 拖放支援
+      const dropZone = document.getElementById("drop-zone");
+      ["dragenter", "dragover"].forEach(evtName => {
+        dropZone.addEventListener(evtName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropZone.classList.add("drop-active");
+        });
+      });
+      ["dragleave", "drop"].forEach(evtName => {
+        dropZone.addEventListener(evtName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropZone.classList.remove("drop-active");
+        });
+      });
+      dropZone.addEventListener("drop", (e) => {
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+          handleLocalArchiveFile(e.dataTransfer.files[0]);
+        }
+      });
+
+      // 搜尋輸入與清除
+      const searchInput = document.getElementById("search-input");
+      const clearBtn = document.getElementById("btn-clear-search");
+
+      searchInput.addEventListener("input", (e) => {
+        appState.searchQuery = e.target.value;
+        if (appState.searchQuery.length > 0) {
+          clearBtn.classList.remove("hidden");
+        } else {
+          clearBtn.classList.add("hidden");
+        }
+        applyFiltersAndRenderTree();
+      });
+
+      clearBtn.addEventListener("click", () => {
+        searchInput.value = "";
+        appState.searchQuery = "";
+        clearBtn.classList.add("hidden");
+        applyFiltersAndRenderTree();
+      });
+
+      // 副檔名下拉篩選
+      document.getElementById("ext-filter").addEventListener("change", (e) => {
+        appState.extFilter = e.target.value;
+        applyFiltersAndRenderTree();
+      });
+
+      // 展開全部 / 全部收合
+      document.getElementById("btn-expand-all").addEventListener("click", () => {
+        if (!appState.dataset) return;
+        const allDirs = new Set();
+        appState.dataset.files.forEach(f => {
+          const parts = f.path.split("/");
+          for (let i = 1; i < parts.length; i++) {
+            allDirs.add(parts.slice(0, i).join("/"));
+          }
+        });
+        appState.expandedDirs = allDirs;
+        renderTreeNodes();
+      });
+
+      document.getElementById("btn-collapse-all").addEventListener("click", () => {
+        appState.expandedDirs.clear();
+        renderTreeNodes();
+      });
+
+      // 一鍵複製 .gitignore
+      document.getElementById("btn-copy-gitignore").addEventListener("click", () => {
+        const text = document.getElementById("gitignore-code").innerText;
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        try {
+          document.execCommand("copy");
+          showToast("✓ 已複製安全版 .gitignore 範本至剪貼簿！", "success");
+        } catch (err) {
+          showToast("複製失敗，請手動選取程式碼複製。", "warning");
+        }
+        document.body.removeChild(textarea);
+      });
+    });
+  </script>
+</body>
+</html>
