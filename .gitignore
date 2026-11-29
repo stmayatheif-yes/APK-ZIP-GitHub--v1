@@ -1,0 +1,19 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local archives and potentially sensitive analysis outputs
+*.apk
+*.aab
+*.zip
+*.jar
+*.xapk
+*.7z
+*.rar
+*.keystore
+*.jks
+*.bks
+.env
+.env.*
